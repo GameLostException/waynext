@@ -1,16 +1,44 @@
 #!/usr/bin/env bash
 # waynext launcher
+#
+# Handles stale socket cleanup so the daemon always (re)starts correctly
+# even if a previous instance crashed and left a dead socket behind.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WAYNEXT_PY="${SCRIPT_DIR}/waynext.py"
+SOCK="/tmp/waynext-$(id -u).sock"
 
 CMD="${1:-toggle}"
 
+# Ensure Wayland env vars are set — exec-once in Hyprland may run before the
+# user session exports them to the environment.
+export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-1}"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$(id -u)/bus}"
+
+# Remove a stale socket (file exists but nothing is listening) so that
+# waynext.py's send_ipc() gets FileNotFoundError and starts a fresh daemon
+# instead of getting ConnectionRefused and potentially failing silently.
+if [[ -S "$SOCK" ]]; then
+    if ! python3 -c "
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    s.connect('$SOCK')
+    s.close()
+    sys.exit(0)   # daemon alive
+except Exception:
+    sys.exit(1)   # stale
+" 2>/dev/null; then
+        rm -f "$SOCK"
+    fi
+fi
+
 if [[ "$CMD" == "restart" ]]; then
     pkill -f "waynext.py" 2>/dev/null || true
-    rm -f "/tmp/waynext-$(id -u).sock"
+    rm -f "$SOCK"
     sleep 0.3
     exec python3 "$WAYNEXT_PY" show
 fi

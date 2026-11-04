@@ -67,9 +67,10 @@ install: check
 	@mkdir -p $(BINDIR)
 	@cp waynext.py $(BINDIR)/waynext.py
 	@chmod +x $(BINDIR)/waynext.py
-	@echo '#!/usr/bin/env bash' > $(BINDIR)/waynext
-	@echo '# waynext launcher' >> $(BINDIR)/waynext
-	@echo 'exec python3 "$(BINDIR)/waynext.py" "$$@"' >> $(BINDIR)/waynext
+	@# Copy the launcher script verbatim — do NOT regenerate it inline.
+	@# The launcher handles stale-socket cleanup and Wayland env setup.
+	@# Regenerating it here would silently discard those fixes on every reinstall.
+	@sed 's|WAYNEXT_PY=.*|WAYNEXT_PY="$(BINDIR)/waynext.py"|' waynext > $(BINDIR)/waynext
 	@chmod +x $(BINDIR)/waynext
 	@cp waynext-status $(BINDIR)/waynext-status
 	@chmod +x $(BINDIR)/waynext-status

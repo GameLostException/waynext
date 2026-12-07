@@ -29,7 +29,7 @@ def _make_gi_mock() -> None:
 
     # gi.repository sub-modules used by waynext
     repo = types.ModuleType("gi.repository")
-    for name in ("Gtk", "Gdk", "GLib", "Adw", "Gtk4LayerShell", "Pango"):
+    for name in ("Gtk", "Gdk", "Gio", "GLib", "Adw", "Gtk4LayerShell", "Pango"):
         mod = MagicMock()
         setattr(repo, name, mod)
         sys.modules[f"gi.repository.{name}"] = mod

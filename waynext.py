@@ -78,7 +78,7 @@ gi.require_version("Gtk4LayerShell", "1.0")
 gi.require_version("Adw", "1")
 
 import yaml
-from gi.repository import Adw, Gdk, GLib, Gtk, Gtk4LayerShell, Pango
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Gtk4LayerShell, Pango
 
 # ── Logging ──────────────────────────────────────────────────────────────────
 
@@ -154,6 +154,7 @@ class Meeting:
     attendees: list[dict] = field(default_factory=list)
     visio_url: str | None = None
     visio_icon: str = "Video"
+    all_day: bool = False
 
 
 @dataclass
@@ -303,6 +304,57 @@ def is_imminent(meetings: list[Meeting]) -> bool:
         return False
     secs = (m.start - datetime.now(timezone.utc)).total_seconds()
     return 0 < secs < 120
+
+
+# ── Desktop notifications (SPEC.md §13) ───────────────────────────────────────
+
+NOTIFY_SOON_S = 5 * 60  # "soon" notification this long before start
+NOTIFY_NOW_GRACE_S = 2 * 60  # "now" notification only this long after start
+NOTIFY_CHECK_S = 10  # how often due notifications are checked
+
+
+@dataclass
+class NotificationPayload:
+    summary: str
+    body: str
+    actions: list[str]
+    urgency: int  # 1 = normal, 2 = critical
+    expire_timeout: int  # -1 = server default, 0 = never
+
+
+def notification_key(m: Meeting, kind: str) -> str:
+    """Identify one notification; a moved meeting gets a new key."""
+    return f"{m.event_id}|{m.start.isoformat()}|{kind}"
+
+
+def due_notifications(
+    meetings: list[Meeting], now: datetime, sent: set[str]
+) -> list[tuple[Meeting, str]]:
+    """Return (meeting, kind) pairs to notify now; kind is 'soon' or 'now'."""
+    due = []
+    for m in meetings:
+        if m.all_day:
+            continue
+        secs = (m.start - now).total_seconds()
+        if 0 < secs <= NOTIFY_SOON_S:
+            kind = "soon"
+        elif -NOTIFY_NOW_GRACE_S < secs <= 0:
+            kind = "now"
+        else:
+            continue
+        if notification_key(m, kind) not in sent:
+            due.append((m, kind))
+    return due
+
+
+def notification_payload(m: Meeting, kind: str, now: datetime) -> NotificationPayload:
+    """Build the notification for one meeting."""
+    at = m.start.astimezone().strftime("%H:%M")
+    actions = ["copy", "Copy link", "open", "Open link"] if m.visio_url else []
+    if kind == "now":
+        return NotificationPayload(m.summary, f"Starting now · {at}", actions, 2, 0)
+    mins = -(-int((m.start - now).total_seconds()) // 60)  # round up
+    return NotificationPayload(m.summary, f"Starts in {mins} min · {at}", actions, 1, -1)
 
 
 def waybar_json(state: CalState, cfg: dict) -> str:
@@ -503,6 +555,7 @@ class CalWorker:
                     attendees=ev.get("attendees", []),
                     visio_url=visio_url,
                     visio_icon=visio_icon,
+                    all_day="dateTime" not in start_raw,
                 )
             )
 
@@ -776,6 +829,83 @@ def _wait_for_browser_activation(
     return ""
 
 
+class MeetingNotifier:
+    """Sends meeting notifications over D-Bus and handles their buttons."""
+
+    def __init__(self, copy_link: Callable[[str], None], open_link: Callable[[str], None]) -> None:
+        self._copy_link = copy_link
+        self._open_link = open_link
+        self._urls: dict[int, str] = {}  # notification id → conference URL
+        self.sent: set[str] = set()
+        self._proxy = None  # connected on first send
+
+    def _connect(self):  # type: ignore[no-untyped-def]
+        if self._proxy is None:
+            self._proxy = Gio.DBusProxy.new_for_bus_sync(
+                Gio.BusType.SESSION,
+                Gio.DBusProxyFlags.NONE,
+                None,
+                "org.freedesktop.Notifications",
+                "/org/freedesktop/Notifications",
+                "org.freedesktop.Notifications",
+                None,
+            )
+            self._proxy.connect("g-signal", self._on_signal)
+        return self._proxy
+
+    def send(self, m: Meeting, kind: str, now: datetime) -> None:
+        key = notification_key(m, kind)
+        self.sent.add(key)  # added now so the next tick doesn't resend while in flight
+        p = notification_payload(m, kind, now)
+        args = GLib.Variant(
+            "(susssasa{sv}i)",
+            (
+                "waynext",
+                0,
+                "appointment-soon",
+                p.summary,
+                p.body,
+                p.actions,
+                {"urgency": GLib.Variant("y", p.urgency)},
+                p.expire_timeout,
+            ),
+        )
+
+        def _done(proxy, result) -> None:  # type: ignore[no-untyped-def]
+            try:
+                (nid,) = proxy.call_finish(result).unpack()
+            except Exception as e:
+                log.error("notification failed: %s", e)
+                self.sent.discard(key)  # retry on the next tick
+                return
+            if m.visio_url:
+                self._urls[nid] = m.visio_url
+
+        try:
+            self._connect().call("Notify", args, Gio.DBusCallFlags.NONE, -1, None, _done)
+            log.info("notification sent: %s (%s)", m.summary, kind)
+        except Exception as e:
+            log.error("notification failed: %s", e)
+            self.sent.discard(key)  # retry on the next tick
+
+    def _on_signal(self, _proxy, _sender, signal: str, params) -> None:  # type: ignore[no-untyped-def]
+        if signal == "ActionInvoked":
+            nid, action = params.unpack()
+            self._on_action(nid, action)
+        elif signal == "NotificationClosed":
+            nid, _reason = params.unpack()
+            self._urls.pop(nid, None)
+
+    def _on_action(self, nid: int, action: str) -> None:
+        url = self._urls.get(nid)
+        if url is None:
+            return
+        if action == "copy":
+            self._copy_link(url)
+        elif action == "open":
+            self._open_link(url)
+
+
 class WayNextWindow(Gtk.Window):
     """GTK4 popup window for waynext."""
 
@@ -788,6 +918,10 @@ class WayNextWindow(Gtk.Window):
         self._setup_layer_shell()
         self._setup_css()
         self._build_ui()
+
+        self._cal_state = CalState()
+        self._notifier = MeetingNotifier(self._copy_to_clipboard, self._open_url)
+        GLib.timeout_add_seconds(NOTIFY_CHECK_S, self._check_notifications)
 
         self._cal = CalWorker(on_update=self._on_cal_update)
         self._cal.fetch()
@@ -1171,7 +1305,15 @@ class WayNextWindow(Gtk.Window):
 
     # ── Calendar update callback (GTK thread) ─────────────────────────────────
 
+    def _check_notifications(self) -> bool:
+        if self._cal_state.status == "ok":
+            now = datetime.now(timezone.utc)
+            for m, kind in due_notifications(self._cal_state.meetings, now, self._notifier.sent):
+                self._notifier.send(m, kind, now)
+        return True  # keep the timer running
+
     def _on_cal_update(self, state: CalState) -> None:
+        self._cal_state = state
         self._refresh_status(state)
         self._refresh_meetings(state)
         self._schedule_imminent_signal(state)

@@ -19,12 +19,16 @@ meetings, colour-coded by attendee composition.
 - **Inline settings panel** — configure lookahead window, domain, refresh
   interval, and colours without leaving the popup
 - **Help button** — renders this README in your browser
+- **Desktop notifications** — a normal notification 5 min before each meeting
+  and a critical one at start, each with *Copy link* and *Open link* buttons
+  (details and notification-server requirements: SPEC.md §13)
 
 ## Requirements
 
 - Wayland compositor (tested on Hyprland)
 - [Waybar](https://github.com/Alexays/Waybar)
 - [gtk4-layer-shell](https://github.com/wmww/gtk4-layer-shell)
+- A desktop notification server (tested with swaync) for meeting notifications
 - Python 3.11+
 - A Google account with Calendar access
 

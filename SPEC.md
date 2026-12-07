@@ -275,6 +275,7 @@ waynext/
 ├── tests/
 │   ├── test_calendar.py
 │   ├── test_config.py
+│   ├── test_notifications.py
 │   └── test_ipc.py
 └── .gitignore
 ```
@@ -321,3 +322,31 @@ Before every commit and before any push:
 - [ ] No tokens or secrets in environment variables in CI config
 - [ ] `.gitignore` covers all credential paths
 - [ ] OAuth scopes are read-only (`calendar.readonly`)
+
+---
+
+## 13. Desktop Notifications
+
+The daemon sends standard freedesktop notifications (`org.freedesktop.Notifications`
+over D-Bus) for every meeting shown in the list (declined meetings are already
+excluded). All-day events never notify.
+
+| When | Urgency | Body | Expiry |
+|---|---|---|---|
+| 5 min before start | normal | `Starts in 5 min · HH:MM` | the notification server's normal timeout |
+| At start (0 min) | critical | `Starting now · HH:MM` | never; stays until the user dismisses it |
+
+- **Summary:** the meeting title. **App name:** `waynext`.
+- **Buttons:** `Copy link` (copies the conference URL, same as the row's copy
+  button) and `Open link` (opens it, same as the row's link button). A meeting
+  with no conference link gets no buttons.
+- **Expiry:** waynext sends `expire_timeout = 0` for the critical notification.
+  The notification server decides whether to honour it: with swaync,
+  `timeout-critical` must be `0` (swaync's default) for it to stay on screen.
+- **Timing:** checked every 10 s. A notification fires at most once per meeting
+  and kind; a meeting moved to another time notifies again. If the daemon starts
+  less than 5 min before a meeting, the 5-min notification fires at once. The
+  0-min one fires only within 2 min of the start, so a daemon started mid-meeting
+  stays quiet.
+- Sent-notification memory lives in the daemon only: a restart inside a window
+  can repeat a notification.
